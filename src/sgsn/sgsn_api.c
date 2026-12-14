@@ -73,6 +73,8 @@ struct api_conn {
 	time_t last_activity;
 	char *resp;		/* malloc'd HTTP response, written by the API thread */
 	size_t resp_len;
+	bool wait_main;		/* full request waiting for the main loop */
+	time_t deadline;	/* when wait_main gives up with 503 */
 };
 
 /* The API thread only does socket I/O. Parsed requests are handed to the
@@ -93,10 +95,10 @@ static struct api_conn *g_api_conns[SGSN_API_MAX_CLIENTS];
 static pthread_t g_api_thread;
 static volatile bool g_api_thread_run;
 static pthread_mutex_t g_api_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_api_job_cond = PTHREAD_COND_INITIALIZER;
 static struct api_conn *g_api_job_conn;
 static enum api_job_state g_api_job_state;
-static int g_api_wake_pipe[2] = { -1, -1 };
+static int g_api_wake_pipe[2] = { -1, -1 };	/* API thread -> main loop */
+static int g_api_done_pipe[2] = { -1, -1 };	/* main loop -> API thread */
 static struct osmo_fd g_api_wake_ofd;
 static pthread_mutex_t g_api_trace_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1019,52 +1021,94 @@ static void api_idle_sweep(void)
 	for (i = 0; i < SGSN_API_MAX_CLIENTS; i++) {
 		struct api_conn *ac = g_api_conns[i];
 
-		if (!ac)
+		if (!ac || ac->wait_main)
 			continue;
 		if (now - ac->last_activity >= SGSN_API_IDLE_SEC)
 			api_client_close(ac);
 	}
 }
 
-/* API thread: queue ac for handle_request() in the main loop and wait for
- * the response. A job the main loop has not picked up within
- * SGSN_API_MAIN_WAIT_SEC is withdrawn; a running one is always waited for,
- * since the main loop is using ac. */
-static void api_run_in_main(struct api_conn *ac)
+/* Hand the next waiting connection to the main loop. The API thread does not
+ * block: /health and other clients keep being served while this one waits. */
+static void api_submit_next(void)
 {
-	struct timespec deadline;
+	struct api_conn *ac = NULL;
+	unsigned i;
 	const char one = 1;
-	bool done;
-
-	clock_gettime(CLOCK_REALTIME, &deadline);
-	deadline.tv_sec += SGSN_API_MAIN_WAIT_SEC;
 
 	pthread_mutex_lock(&g_api_lock);
+	if (g_api_job_state != API_JOB_NONE) {
+		pthread_mutex_unlock(&g_api_lock);
+		return;
+	}
+	for (i = 0; i < SGSN_API_MAX_CLIENTS; i++) {
+		struct api_conn *c = g_api_conns[i];
+
+		if (c && c->wait_main) {
+			ac = c;
+			break;
+		}
+	}
+	if (!ac) {
+		pthread_mutex_unlock(&g_api_lock);
+		return;
+	}
 	g_api_job_conn = ac;
 	g_api_job_state = API_JOB_PENDING;
 	pthread_mutex_unlock(&g_api_lock);
 
 	if (write(g_api_wake_pipe[1], &one, 1) < 0 && errno != EAGAIN)
 		fprintf(stderr, "HTTP API wake failed: %s\n", strerror(errno));
+}
+
+/* Complete finished jobs and time out ones the main loop has not started.
+ * A RUNNING job is left alone: the main loop still owns that connection. */
+static void api_service_jobs(void)
+{
+	struct api_conn *finished = NULL;
+	struct api_conn *give_up[SGSN_API_MAX_CLIENTS];
+	unsigned n_give_up = 0;
+	struct api_conn *active = NULL;
+	time_t now = time(NULL);
+	unsigned i;
 
 	pthread_mutex_lock(&g_api_lock);
-	while (g_api_job_state != API_JOB_DONE && g_api_thread_run) {
-		int rc;
-
-		if (g_api_job_state == API_JOB_PENDING)
-			rc = pthread_cond_timedwait(&g_api_job_cond, &g_api_lock, &deadline);
-		else
-			rc = pthread_cond_wait(&g_api_job_cond, &g_api_lock);
-		if (rc == ETIMEDOUT && g_api_job_state == API_JOB_PENDING)
-			break;
+	if (g_api_job_state == API_JOB_DONE) {
+		finished = g_api_job_conn;
+		g_api_job_conn = NULL;
+		g_api_job_state = API_JOB_NONE;
+	} else if (g_api_job_state == API_JOB_PENDING && g_api_job_conn &&
+		   now >= g_api_job_conn->deadline) {
+		give_up[n_give_up++] = g_api_job_conn;
+		g_api_job_conn->wait_main = false;
+		g_api_job_conn = NULL;
+		g_api_job_state = API_JOB_NONE;
+	} else if (g_api_job_state == API_JOB_PENDING || g_api_job_state == API_JOB_RUNNING) {
+		active = g_api_job_conn;
 	}
-	done = g_api_job_state == API_JOB_DONE;
-	g_api_job_conn = NULL;
-	g_api_job_state = API_JOB_NONE;
 	pthread_mutex_unlock(&g_api_lock);
 
-	if (!done)
-		api_send(ac, 503, "Service Unavailable", NULL, NULL);
+	for (i = 0; i < SGSN_API_MAX_CLIENTS && n_give_up < SGSN_API_MAX_CLIENTS; i++) {
+		struct api_conn *ac = g_api_conns[i];
+
+		if (!ac || !ac->wait_main || ac == active || now < ac->deadline)
+			continue;
+		ac->wait_main = false;
+		give_up[n_give_up++] = ac;
+	}
+
+	if (finished) {
+		finished->wait_main = false;
+		api_flush(finished);
+		api_client_close(finished);
+	}
+	for (i = 0; i < n_give_up; i++) {
+		api_send(give_up[i], 503, "Service Unavailable", NULL, NULL);
+		api_flush(give_up[i]);
+		api_client_close(give_up[i]);
+	}
+	if (finished || n_give_up)
+		api_submit_next();
 }
 
 /* Main loop: run the queued request. */
@@ -1088,9 +1132,19 @@ static int api_wake_cb(struct osmo_fd *ofd, unsigned int what)
 	handle_request(ac, ac->buf);
 
 	pthread_mutex_lock(&g_api_lock);
-	g_api_job_state = API_JOB_DONE;
-	pthread_cond_broadcast(&g_api_job_cond);
-	pthread_mutex_unlock(&g_api_lock);
+	/* The API thread may have shut down and dropped the connection. */
+	if (g_api_job_state == API_JOB_RUNNING && g_api_job_conn == ac) {
+		g_api_job_state = API_JOB_DONE;
+		pthread_mutex_unlock(&g_api_lock);
+		if (g_api_done_pipe[1] >= 0) {
+			const char one = 1;
+
+			if (write(g_api_done_pipe[1], &one, 1) < 0 && errno != EAGAIN)
+				fprintf(stderr, "HTTP API done-notify failed: %s\n", strerror(errno));
+		}
+	} else {
+		pthread_mutex_unlock(&g_api_lock);
+	}
 	return 0;
 }
 
@@ -1138,12 +1192,15 @@ static void api_client_read(struct api_conn *ac)
 		return;
 
 	*hdr_end = '\0';
-	if (api_is_health(ac->buf))
+	if (api_is_health(ac->buf)) {
 		api_send(ac, 200, "OK", "application/json", "{\"status\":\"ok\"}");
-	else
-		api_run_in_main(ac);
-	api_flush(ac);
-	api_client_close(ac);
+		api_flush(ac);
+		api_client_close(ac);
+		return;
+	}
+	ac->wait_main = true;
+	ac->deadline = time(NULL) + SGSN_API_MAIN_WAIT_SEC;
+	api_submit_next();
 }
 
 static void *api_thread_main(void *arg)
@@ -1151,12 +1208,21 @@ static void *api_thread_main(void *arg)
 	(void)arg;
 
 	while (g_api_thread_run) {
-		struct pollfd pfds[1 + SGSN_API_MAX_CLIENTS];
+		struct pollfd pfds[2 + SGSN_API_MAX_CLIENTS];
+		int listen_slot = -1, done_slot = -1;
 		nfds_t nfds = 0;
 		unsigned i;
 		int rc;
 
+		if (g_api_done_pipe[0] >= 0) {
+			done_slot = nfds;
+			pfds[nfds].fd = g_api_done_pipe[0];
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+		}
 		if (g_api_listen_fd >= 0) {
+			listen_slot = nfds;
 			pfds[nfds].fd = g_api_listen_fd;
 			pfds[nfds].events = POLLIN;
 			pfds[nfds].revents = 0;
@@ -1164,7 +1230,7 @@ static void *api_thread_main(void *arg)
 		}
 
 		for (i = 0; i < SGSN_API_MAX_CLIENTS; i++) {
-			if (!g_api_conns[i])
+			if (!g_api_conns[i] || g_api_conns[i]->wait_main)
 				continue;
 			pfds[nfds].fd = g_api_conns[i]->fd;
 			pfds[nfds].events = POLLIN;
@@ -1180,19 +1246,20 @@ static void *api_thread_main(void *arg)
 			break;
 		}
 
-		if (rc == 0) {
-			api_idle_sweep();
-			continue;
-		}
+		if (done_slot >= 0 && (pfds[done_slot].revents & (POLLIN | POLLERR | POLLHUP))) {
+			char drain[16];
 
-		if (g_api_listen_fd >= 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)))
+			while (read(g_api_done_pipe[0], drain, sizeof(drain)) > 0)
+				;
+		}
+		if (listen_slot >= 0 && (pfds[listen_slot].revents & (POLLIN | POLLERR | POLLHUP)))
 			api_accept_all();
 
 		for (i = 0; i < SGSN_API_MAX_CLIENTS; i++) {
 			struct api_conn *ac = g_api_conns[i];
 			nfds_t p;
 
-			if (!ac)
+			if (!ac || ac->wait_main)
 				continue;
 			for (p = 0; p < nfds; p++) {
 				if (pfds[p].fd != ac->fd)
@@ -1202,6 +1269,9 @@ static void *api_thread_main(void *arg)
 				break;
 			}
 		}
+		if (rc == 0)
+			api_idle_sweep();
+		api_service_jobs();
 	}
 
 	return NULL;
@@ -2083,6 +2153,12 @@ int sgsn_api_init(struct sgsn_instance *inst)
 	}
 	osmo_sock_set_nonblock(g_api_wake_pipe[0], 1);
 	osmo_sock_set_nonblock(g_api_wake_pipe[1], 1);
+	if (pipe(g_api_done_pipe) < 0) {
+		LOGP(DGPRS, LOGL_ERROR, "HTTP API pipe() failed: %s\n", strerror(errno));
+		goto err_pipe;
+	}
+	osmo_sock_set_nonblock(g_api_done_pipe[0], 1);
+	osmo_sock_set_nonblock(g_api_done_pipe[1], 1);
 	osmo_fd_setup(&g_api_wake_ofd, g_api_wake_pipe[0], OSMO_FD_READ, api_wake_cb, NULL, 0);
 	if (osmo_fd_register(&g_api_wake_ofd) < 0) {
 		LOGP(DGPRS, LOGL_ERROR, "HTTP API wake fd register failed\n");
@@ -2103,6 +2179,11 @@ int sgsn_api_init(struct sgsn_instance *inst)
 	return 0;
 
 err_pipe:
+	if (g_api_done_pipe[0] >= 0)
+		close(g_api_done_pipe[0]);
+	if (g_api_done_pipe[1] >= 0)
+		close(g_api_done_pipe[1]);
+	g_api_done_pipe[0] = g_api_done_pipe[1] = -1;
 	close(g_api_wake_pipe[0]);
 	close(g_api_wake_pipe[1]);
 	g_api_wake_pipe[0] = g_api_wake_pipe[1] = -1;
@@ -2127,19 +2208,26 @@ void sgsn_api_shutdown(void)
 	if (g_api_listen_fd < 0)
 		return;
 
-	pthread_mutex_lock(&g_api_lock);
 	g_api_thread_run = false;
-	pthread_cond_broadcast(&g_api_job_cond);
-	pthread_mutex_unlock(&g_api_lock);
 	shutdown(g_api_listen_fd, SHUT_RDWR);
 	close(g_api_listen_fd);
 	g_api_listen_fd = -1;
+	if (g_api_done_pipe[1] >= 0) {
+		const char one = 1;
+		ssize_t wr = write(g_api_done_pipe[1], &one, 1);
+
+		if (wr < 0)
+			wr = 0;
+	}
 	pthread_join(g_api_thread, NULL);
 
 	osmo_fd_unregister(&g_api_wake_ofd);
 	close(g_api_wake_pipe[0]);
 	close(g_api_wake_pipe[1]);
 	g_api_wake_pipe[0] = g_api_wake_pipe[1] = -1;
+	close(g_api_done_pipe[0]);
+	close(g_api_done_pipe[1]);
+	g_api_done_pipe[0] = g_api_done_pipe[1] = -1;
 
 	for (i = 0; i < SGSN_API_MAX_CLIENTS; i++) {
 		if (g_api_conns[i])
