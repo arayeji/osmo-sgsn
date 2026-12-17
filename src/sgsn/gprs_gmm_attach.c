@@ -205,13 +205,43 @@ static void attach_proceed_after_auth(struct osmo_fsm_inst *fi)
 	gmm_attach_fsm_state_chg(fi, ST_ACCEPT);
 }
 
+extern struct sgsn_mm_ctx *sgsn_mm_ctx_free_watch;
+extern bool sgsn_mm_ctx_free_watch_hit;
+
+/* Run sgsn_auth_request() and report whether it freed ctx (and with it the
+ * attach FSM instance, which is talloc-parented by ctx). */
+static bool auth_request_frees_ctx(struct sgsn_mm_ctx *ctx)
+{
+	struct sgsn_mm_ctx *prev_watch = sgsn_mm_ctx_free_watch;
+	bool prev_hit = sgsn_mm_ctx_free_watch_hit;
+	bool freed;
+
+	sgsn_mm_ctx_free_watch = ctx;
+	sgsn_mm_ctx_free_watch_hit = false;
+	sgsn_auth_request(ctx);
+	freed = sgsn_mm_ctx_free_watch_hit;
+	sgsn_mm_ctx_free_watch = prev_watch;
+	sgsn_mm_ctx_free_watch_hit = prev_hit;
+	return freed;
+}
+
 static void st_auth(struct osmo_fsm_inst *fi, uint32_t event, void *data)
 {
 	struct sgsn_mm_ctx *ctx = fi->priv;
 
 	switch (event) {
 	case E_AUTH_RESP_RECV_SUCCESS:
-		sgsn_auth_request(ctx);
+		/* sgsn_auth_request() can synchronously reject the attach
+		 * (subscriber with an HLR error cause -> sgsn_auth_update() ->
+		 * access_denied -> E_REJECT -> st_reject), which terminates fi
+		 * and frees ctx. Continuing on the freed fi re-armed its freed
+		 * timer and corrupted libosmocore's timer tree (SEGVs in
+		 * osmo_timer_add/rb_insert_color, 2026-12-16/17). */
+		if (auth_request_frees_ctx(ctx))
+			return;
+		/* A nested E_VLR_ANSWERED (access_granted) already moved on. */
+		if (fi->state != ST_AUTH)
+			return;
 		attach_proceed_after_auth(fi);
 		break;
 	case E_VLR_ANSWERED:
