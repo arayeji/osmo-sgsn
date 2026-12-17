@@ -398,19 +398,34 @@ static int encode_mm_context(struct sgsn_mm_ctx *mm, uint8_t *buf, size_t buf_le
 	return encode_gsm_mm_context(mm, buf, buf_len);
 }
 
-static int ie_slot_alloc(union gtpie_member *ie[GTPIE_SIZE])
+/* gtpie_encaps3() encodes ie[] in index order and the other IEs sit at
+ * ie[<type>], so PDP Context IEs must go after MM Context (129) to keep the
+ * ascending type order of TS 29.060 7.7. GTPIE_GSN_ADDR is filled in later
+ * by libgtp, so leave that slot free. */
+static int pdp_ie_slot_alloc(union gtpie_member *ie[GTPIE_SIZE])
 {
 	int i;
-	for (i = 0; i < GTPIE_SIZE; i++) {
+	for (i = GTPIE_PDP_CONTEXT; i < GTPIE_SIZE; i++) {
+		if (i == GTPIE_GSN_ADDR)
+			continue;
 		if (!ie[i])
 			return i;
 	}
 	return -1;
 }
 
+static struct sgsn_ctx_xfer *ctx_xfer_take(uint32_t local_ref);
+
 static void ctx_xfer_link(uint32_t local_ref, struct sgsn_mm_ctx *mm)
 {
 	struct sgsn_ctx_xfer *xfer;
+
+	/* libgtp reuses a TEIC once its request timed out without a Context
+	 * Ack; drop any stale transfer on it so a late Ack cannot cancel the
+	 * PS context of an unrelated subscriber. */
+	xfer = ctx_xfer_take(local_ref);
+	if (xfer)
+		talloc_free(xfer);
 
 	xfer = talloc_zero(sgsn, struct sgsn_ctx_xfer);
 	if (!xfer)
@@ -441,7 +456,7 @@ static int send_ctx_resp_error(struct gsn_t *gsn, uint32_t local_ref, uint8_t ca
 static int send_ctx_resp_accept(struct gsn_t *gsn, uint32_t local_ref, struct sgsn_mm_ctx *mm)
 {
 	union gtpie_member *ie[GTPIE_SIZE] = { NULL };
-	union gtpie_member cause_ie, imsi_ie, rai_ie, ptmsi_ie, ptmsi_sig_ie, recovery_ie, mm_ie;
+	union gtpie_member cause_ie, imsi_ie, mm_ie;
 	union gtpie_member pdp_ie[SGSN_CTX_MAX_PDP_IE];
 	uint8_t mm_buf[SGSN_CTX_MM_BUF];
 	uint8_t pdp_buf[SGSN_CTX_PDP_BUF];
@@ -457,26 +472,11 @@ static int send_ctx_resp_accept(struct gsn_t *gsn, uint32_t local_ref, struct sg
 	imsi_ie.tv8.v = imsi_str_to_gtp64(mm->imsi);
 	ie[GTPIE_IMSI] = &imsi_ie;
 
-	rai_ie.tv0.t = GTPIE_RAI;
-	osmo_routing_area_id_encode_buf(rai_ie.tv0.v, sizeof(rai_ie.tv0.v), &mm->ra);
-	ie[GTPIE_RAI] = &rai_ie;
-
-	if (mm->p_tmsi) {
-		ptmsi_ie.tv4.t = GTPIE_P_TMSI;
-		ptmsi_ie.tv4.v = htonl(mm->p_tmsi);
-		ie[GTPIE_P_TMSI] = &ptmsi_ie;
-	}
-	if (mm->p_tmsi_sig) {
-		ptmsi_sig_ie.tv0.t = GTPIE_P_TMSI_S;
-		ptmsi_sig_ie.tv0.v[0] = (mm->p_tmsi_sig >> 16) & 0xff;
-		ptmsi_sig_ie.tv0.v[1] = (mm->p_tmsi_sig >> 8) & 0xff;
-		ptmsi_sig_ie.tv0.v[2] = mm->p_tmsi_sig & 0xff;
-		ie[GTPIE_P_TMSI_S] = &ptmsi_sig_ie;
-	}
-
-	recovery_ie.tv1.t = GTPIE_RECOVERY;
-	recovery_ie.tv1.v = gsn->restart_counter;
-	ie[GTPIE_RECOVERY] = &recovery_ie;
+	/* Only IEs of TS 29.060 7.5.4. RAI, P-TMSI, P-TMSI Signature and
+	 * Recovery are not part of the SGSN Context Response; being TV IEs a
+	 * receiver cannot skip them, and the open5gs MME dropped every
+	 * response (no TLV description for type 3), never sent a Context
+	 * Ack, and the UE's TAU from 3G kept failing. */
 
 	mm_len = encode_mm_context(mm, mm_buf, sizeof(mm_buf));
 	if (mm_len < 0)
@@ -501,7 +501,7 @@ static int send_ctx_resp_accept(struct gsn_t *gsn, uint32_t local_ref, struct sg
 			continue;
 		}
 
-		slot = ie_slot_alloc(ie);
+		slot = pdp_ie_slot_alloc(ie);
 		if (slot < 0)
 			break;
 
@@ -566,8 +566,20 @@ static void ctx_xfer_finish(struct sgsn_ctx_xfer *xfer, uint8_t cause)
 
 	if (cause == GTPCAUSE_ACC_REQ) {
 		LOGMMCTXP(LOGL_NOTICE, mm, "SGSN Context Ack accepted: releasing local PS context\n");
-		llist_for_each_entry_safe(pctx, pctx2, &mm->pdp_list, list)
-			sgsn_delete_pdp_ctx(pctx);
+		/* The new node has taken the PDP contexts over and updated the
+		 * GGSN/PGW (TS 23.060 6.9.1.2.2, TS 23.401 D.3.6): release them
+		 * locally only. A Gn Delete PDP Context here would tear down the
+		 * session that now belongs to the MME/SGW. */
+		llist_for_each_entry_safe(pctx, pctx2, &mm->pdp_list, list) {
+			struct pdp_t *lib = pctx->lib;
+
+			pctx->lib = NULL;
+			if (lib) {
+				lib->priv = NULL;
+				pdp_freepdp(lib);
+			}
+			sgsn_pdp_ctx_free(pctx);
+		}
 		gsm0408_gprs_access_cancelled(mm, SGSN_ERROR_CAUSE_NONE);
 	} else {
 		LOGMMCTXP(LOGL_NOTICE, mm, "SGSN Context Ack with cause %u\n", cause);
