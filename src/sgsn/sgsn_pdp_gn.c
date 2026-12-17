@@ -107,14 +107,28 @@ void sgsn_mm_ctx_delete_all_pdp_gn(struct sgsn_mm_ctx *mm)
 	}
 }
 
+extern struct sgsn_mm_ctx *sgsn_mm_ctx_free_watch;
+extern bool sgsn_mm_ctx_free_watch_hit;
+
 static void sgsn_mm_iu_handle_rnc_loss(struct sgsn_mm_ctx *mm)
 {
 	struct osmo_fsm_inst *fi;
+	struct sgsn_mm_ctx *prev_watch = sgsn_mm_ctx_free_watch;
+	bool prev_hit = sgsn_mm_ctx_free_watch_hit;
 
 	if (!mm || mm->ran_type != MM_CTX_T_UTRAN_Iu)
 		return;
 
+	/* Aborting an attach in progress discards the MS and frees mm (seen
+	 * 2026-12-16: SEGV in sgsn_mm_ctx_delete_all_pdp_gn() reading the
+	 * freed mm->pdp_list after an STP restart made the RNC unreachable).
+	 * Watch mm and stop as soon as any step freed it. */
+	sgsn_mm_ctx_free_watch = mm;
+	sgsn_mm_ctx_free_watch_hit = false;
+
 	gmm_att_req_abort_on_iu_loss(mm);
+	if (sgsn_mm_ctx_free_watch_hit)
+		goto out;
 
 	sgsn_mm_iu_unreachable_timer_stop(mm);
 	fi = mm->iu.mm_state_fsm;
@@ -126,9 +140,14 @@ static void sgsn_mm_iu_handle_rnc_loss(struct sgsn_mm_ctx *mm)
 	} else {
 		sgsn_mm_ctx_iu_ranap_free(mm);
 	}
+	if (sgsn_mm_ctx_free_watch_hit)
+		goto out;
 
 	if (sgsn->cfg.iu.rnc_loss_pdp == SGSN_RNC_LOSS_PDP_DELETE_GN)
 		sgsn_mm_ctx_delete_all_pdp_gn(mm);
+out:
+	sgsn_mm_ctx_free_watch = prev_watch;
+	sgsn_mm_ctx_free_watch_hit = prev_hit;
 }
 
 void sgsn_rnc_handle_ps_loss(struct ranap_iu_rnc *rnc)

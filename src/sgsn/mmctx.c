@@ -419,10 +419,19 @@ struct sgsn_mm_ctx *sgsn_mm_ctx_alloc_iu(void *uectx)
 }
 
 
+/* Set by code that calls into FSMs which may free the MM context as a side
+ * effect (e.g. RNC loss -> attach abort -> discard MS). sgsn_mm_ctx_free()
+ * flags it so the caller stops touching the freed context. */
+struct sgsn_mm_ctx *sgsn_mm_ctx_free_watch;
+bool sgsn_mm_ctx_free_watch_hit;
+
 /* this is a hard _free_ function, it doesn't clean up the PDP contexts
  * in libgtp! */
 static void sgsn_mm_ctx_free(struct sgsn_mm_ctx *mm)
 {
+	if (mm == sgsn_mm_ctx_free_watch)
+		sgsn_mm_ctx_free_watch_hit = true;
+
 	struct sgsn_pdp_ctx *pdp, *pdp2;
 
 #ifdef BUILD_IU
