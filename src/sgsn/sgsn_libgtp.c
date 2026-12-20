@@ -564,7 +564,15 @@ int sgsn_delete_pdp_ctx(struct sgsn_pdp_ctx *pctx)
 {
 	if (!pctx || !pctx->ggsn || !pctx->lib)
 		return -EINVAL;
-	if (pctx->state != PDP_STATE_CR_CONF) {
+	/* Without the GGSN's answer its address is still empty and libgtp cannot
+	 * send a Delete; create_pdp_conf() deals with the context in that case.
+	 *
+	 * On Iu the state only becomes CR_CONF after RAB assignment, i.e. after
+	 * the GGSN has confirmed. If the MM context is already gone by then,
+	 * nobody else will ever release this context, so it has to be deleted
+	 * here: otherwise it keeps its libgtp slot forever and the table
+	 * (PDP_MAX) fills up until no PDP context can be activated at all. */
+	if (pctx->state != PDP_STATE_CR_CONF && (pctx->mm || !pctx->lib->gsnrc.l)) {
 		LOGPDPCTXP(LOGL_NOTICE, pctx,
 			   "Skip Delete PDP Context, not confirmed on Gn yet\n");
 		return -EINVAL;
@@ -653,6 +661,11 @@ static int create_pdp_conf(struct pdp_t *pdp, void *cbp, int cause)
 		cause, get_value_string(gtp_cause_strs, cause));
 
 	if (!pctx->mm) {
+		/* The MS left while the Create was in flight. Release the session
+		 * on the GGSN too; delete_pdp_conf() then frees the context. */
+		if (pdp && gtp_cause_successful(cause) &&
+		    sgsn_delete_pdp_ctx(pctx) == 0)
+			return 0;
 		goto reject;
 	}
 
