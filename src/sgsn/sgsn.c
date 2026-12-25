@@ -64,6 +64,7 @@
 #if BUILD_IU
 #include <osmocom/sgsn/iu_rnc_fsm.h>
 #include <osmocom/sgsn/sccp.h>
+#include <osmocom/sgsn/sgsn_pdp_gn.h>
 #endif /* #if BUILD_IU */
 
 #include <time.h>
@@ -166,6 +167,10 @@ static void sgsn_llme_check_cb(void *data_)
 			sgsn_llme_cleanup_free(llme);
 		}
 	}
+
+#if BUILD_IU
+	sgsn_iu_ctx_cleanup_tick();
+#endif
 
 	osmo_timer_schedule(&sgsn->llme_timer, GPRS_LLME_CHECK_TICK, 0);
 }

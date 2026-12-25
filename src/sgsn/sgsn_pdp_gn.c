@@ -14,10 +14,14 @@
 
 #if BUILD_IU
 
+#include <osmocom/sgsn/gprs_gmm.h>
 #include <osmocom/sgsn/gprs_gmm_attach.h>
+#include <osmocom/sgsn/gprs_gmm_fsm.h>
 #include <osmocom/sgsn/gprs_ranap.h>
 #include <osmocom/sgsn/iu_client.h>
+#include <osmocom/sgsn/iu_rnc_fsm.h>
 #include <osmocom/sgsn/sccp.h>
+#include <time.h>
 
 static bool mm_has_active_gn_pdp(const struct sgsn_mm_ctx *mm)
 {
@@ -82,6 +86,30 @@ bool sgsn_mm_ctx_on_rnc(const struct sgsn_mm_ctx *mm, const struct ranap_iu_rnc 
 	return false;
 }
 
+static bool pdp_needs_gn_delete(const struct sgsn_pdp_ctx *pdp)
+{
+	return pdp && pdp->ggsn && pdp->lib && sgsn_pdp_ctx_gn_confirmed(pdp);
+}
+
+void sgsn_mm_ctx_delete_incomplete_pdp_gn(struct sgsn_mm_ctx *mm)
+{
+	struct sgsn_pdp_ctx *pdp, *pdp2;
+
+	if (!mm)
+		return;
+
+	llist_for_each_entry_safe(pdp, pdp2, &mm->pdp_list, list) {
+		if (pdp->state == PDP_STATE_CR_CONF || pdp->ue_pdp_active)
+			continue;
+		if (!pdp_needs_gn_delete(pdp))
+			continue;
+		LOGPDPCTXP(LOGL_NOTICE, pdp,
+			   "Deleting incomplete PDP context on Gn (state=%d)\n",
+			   pdp->state);
+		sgsn_delete_pdp_ctx(pdp);
+	}
+}
+
 void sgsn_mm_ctx_delete_all_pdp_gn(struct sgsn_mm_ctx *mm)
 {
 	struct sgsn_pdp_ctx *pdp, *pdp2;
@@ -96,7 +124,7 @@ void sgsn_mm_ctx_delete_all_pdp_gn(struct sgsn_mm_ctx *mm)
 			continue;
 		/* Create PDP still in flight: GGSN address IEs are empty and
 		 * libgtp Delete-PDP SEGVs on GSN address len=0. */
-		if (pdp->state != PDP_STATE_CR_CONF) {
+		if (!sgsn_pdp_ctx_gn_confirmed(pdp)) {
 			LOGPDPCTXP(LOGL_NOTICE, pdp,
 				   "Skip Gn delete, PDP not confirmed yet (state=%d)\n",
 				   pdp->state);
@@ -105,6 +133,34 @@ void sgsn_mm_ctx_delete_all_pdp_gn(struct sgsn_mm_ctx *mm)
 		LOGPDPCTXP(LOGL_NOTICE, pdp, "Deleting PDP context on Gn\n");
 		sgsn_delete_pdp_ctx(pdp);
 	}
+
+	/* Create may still be in flight. Keep the idle timer so a later
+	 * confirmation is cleaned up instead of sitting forever. */
+	if (mm_has_active_gn_pdp(mm))
+		sgsn_mm_iu_unreachable_timer_start(mm);
+}
+
+bool sgsn_mm_iu_rnc_unavailable(const struct sgsn_mm_ctx *mm)
+{
+	struct ranap_iu_rnc *rnc;
+	bool matched = false;
+
+	if (!mm || mm->ran_type != MM_CTX_T_UTRAN_Iu)
+		return false;
+
+	if (mm->iu.ue_ctx && mm->iu.ue_ctx->rnc) {
+		rnc = mm->iu.ue_ctx->rnc;
+		return !rnc->fi || rnc->fi->state != IU_RNC_ST_READY;
+	}
+
+	llist_for_each_entry(rnc, &sgsn->rnc_list, entry) {
+		if (!sgsn_mm_ctx_on_rnc(mm, rnc))
+			continue;
+		matched = true;
+		if (rnc->fi && rnc->fi->state == IU_RNC_ST_READY)
+			return false;
+	}
+	return matched;
 }
 
 extern struct sgsn_mm_ctx *sgsn_mm_ctx_free_watch;
@@ -185,6 +241,63 @@ void sgsn_mm_iu_unreachable_timer_init(struct sgsn_mm_ctx *mm)
 		return;
 	osmo_timer_setup(&mm->iu.unreachable_gn_pdp_timer,
 			 mm_iu_unreachable_pdp_timer_cb, mm);
+}
+
+static void sgsn_iu_sweep_orphan_pdp(void)
+{
+	struct sgsn_pdp_ctx *pdp, *pdp2;
+
+	llist_for_each_entry_safe(pdp, pdp2, &sgsn->pdp_list, g_list) {
+		if (pdp->mm || pdp->lib)
+			continue;
+		LOGPDPCTXP(LOGL_NOTICE, pdp,
+			   "Freeing orphan PDP context without GTP handle\n");
+		sgsn_pdp_ctx_free(pdp);
+	}
+}
+
+void sgsn_iu_ctx_cleanup_tick(void)
+{
+	struct sgsn_mm_ctx *mm, *mm2;
+	struct timespec now_tp;
+	time_t now, max_age;
+	int rc;
+
+	rc = osmo_clock_gettime(CLOCK_MONOTONIC, &now_tp);
+	if (rc < 0)
+		return;
+	now = now_tp.tv_sec;
+	max_age = gprs_max_time_to_idle();
+
+	sgsn_iu_sweep_orphan_pdp();
+
+	llist_for_each_entry_safe(mm, mm2, &sgsn->mm_list, list) {
+		time_t age;
+
+		if (mm->ran_type != MM_CTX_T_UTRAN_Iu)
+			continue;
+
+		if (!mm->last_seen)
+			mm->last_seen = now;
+
+		if (mm->iu.mm_state_fsm &&
+		    mm->iu.mm_state_fsm->state == ST_PMM_IDLE &&
+		    mm_has_active_gn_pdp(mm) &&
+		    !osmo_timer_pending(&mm->iu.unreachable_gn_pdp_timer))
+			sgsn_mm_iu_unreachable_timer_start(mm);
+
+		if (!mm->iu.mm_state_fsm ||
+		    mm->iu.mm_state_fsm->state != ST_PMM_IDLE)
+			continue;
+
+		age = now - mm->last_seen;
+		if (age > max_age || age < 0) {
+			LOGMMCTXP(LOGL_NOTICE, mm,
+				  "Iu MM inactivity timeout, age %d s, implicit detach\n",
+				  (int)age);
+			gsm0408_gprs_access_cancelled(mm, SGSN_ERROR_CAUSE_NONE);
+		}
+	}
 }
 
 #endif /* BUILD_IU */

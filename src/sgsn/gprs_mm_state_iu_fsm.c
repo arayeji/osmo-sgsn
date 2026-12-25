@@ -104,6 +104,8 @@ static void st_pmm_connected(struct osmo_fsm_inst *fi, uint32_t event, void *dat
 	case E_PMM_PS_CONN_RELEASE:
 		sgsn_mm_ctx_iu_ranap_free(ctx);
 		mm_state_iu_fsm_state_chg(fi, ST_PMM_IDLE);
+		/* Activation never reached the UE: do not keep a GGSN tunnel. */
+		sgsn_mm_ctx_delete_incomplete_pdp_gn(ctx);
 		if (sgsn->cfg.iu.iu_release_pdp == SGSN_IU_RELEASE_PDP_DELETE_GN) {
 			LOGMMCTXP(LOGL_NOTICE, ctx,
 				  "Iu release: deleting PDP contexts on Gn (policy delete-gn)\n");

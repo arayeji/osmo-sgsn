@@ -222,6 +222,7 @@ static void gmm_copy_id(struct msgb *msg, const struct msgb *old)
 void msgid2mmctx(struct sgsn_mm_ctx *mm, const struct msgb *msg)
 {
 	/* check for Iu or Gb */
+	sgsn_mm_ctx_touch(mm);
 	if (!MSG_IU_UE_CTX(msg)) {
 		mm->gb.bvci = msgb_bvci(msg);
 		mm->gb.nsei = msgb_nsei(msg);

@@ -3,6 +3,7 @@
 #include "config.h"
 
 #include <stdint.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <inttypes.h>
 
@@ -197,6 +198,7 @@ struct sgsn_mm_ctx {
 	/* APN Subscribed */
 
 	struct llist_head	pdp_list;
+	time_t			last_seen;	/* CLOCK_MONOTONIC seconds of last UE activity */
 
 	struct rate_ctr_group	*ctrg;
 	struct osmo_timer_list	timer;
@@ -282,6 +284,7 @@ struct sgsn_mm_ctx *sgsn_mm_ctx_alloc_gb(uint32_t tlli,
 struct sgsn_mm_ctx *sgsn_mm_ctx_alloc_iu(void *uectx);
 
 void sgsn_mm_ctx_cleanup_free(struct sgsn_mm_ctx *ctx);
+void sgsn_mm_ctx_touch(struct sgsn_mm_ctx *mm);
 
 void sgsn_mm_ctx_rehash_imsi(struct sgsn_mm_ctx *mm);
 void sgsn_mm_ctx_rehash_ptmsi(struct sgsn_mm_ctx *mm);

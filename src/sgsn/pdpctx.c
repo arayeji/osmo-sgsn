@@ -143,8 +143,12 @@ void sgsn_pdp_ctx_terminate(struct sgsn_pdp_ctx *pdp)
 
 	/* Detach from MM context */
 	pdp_ctx_detach_mm_ctx(pdp);
-	if (pdp->ggsn)
-		sgsn_delete_pdp_ctx(pdp);
+	if (pdp->ggsn && sgsn_delete_pdp_ctx(pdp) == 0)
+		return;
+	if (!pdp->lib)
+		sgsn_pdp_ctx_free(pdp);
+	/* Create still in flight: keep the object until create_pdp_conf()
+	 * sees mm == NULL and deletes or frees it. */
 }
 
 /*

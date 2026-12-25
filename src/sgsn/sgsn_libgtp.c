@@ -68,6 +68,9 @@
 #include <osmocom/sgsn/gprs_bssgp.h>
 #include <osmocom/sgsn/pdpctx.h>
 #include <osmocom/sgsn/sgsn_api.h>
+#ifdef BUILD_IU
+#include <osmocom/sgsn/sgsn_pdp_gn.h>
+#endif
 #include <osmocom/gtp/gtp.h>
 #include <osmocom/gtp/gtpie.h>
 
@@ -560,6 +563,11 @@ struct sgsn_pdp_ctx *sgsn_create_pdp_ctx(struct sgsn_ggsn_ctx *ggsn,
 /* SGSN wants to delete a PDP context, send first DeleteCtxReq on the GTP side,
    then upon DeleteCtx ACK it will send DeactPdpAcc to the MS if still
    connected. */
+bool sgsn_pdp_ctx_gn_confirmed(const struct sgsn_pdp_ctx *pctx)
+{
+	return pctx && pctx->lib && pctx->lib->gsnrc.l > 0;
+}
+
 int sgsn_delete_pdp_ctx(struct sgsn_pdp_ctx *pctx)
 {
 	if (!pctx || !pctx->ggsn || !pctx->lib)
@@ -567,12 +575,11 @@ int sgsn_delete_pdp_ctx(struct sgsn_pdp_ctx *pctx)
 	/* Without the GGSN's answer its address is still empty and libgtp cannot
 	 * send a Delete; create_pdp_conf() deals with the context in that case.
 	 *
-	 * On Iu the state only becomes CR_CONF after RAB assignment, i.e. after
-	 * the GGSN has confirmed. If the MM context is already gone by then,
-	 * nobody else will ever release this context, so it has to be deleted
-	 * here: otherwise it keeps its libgtp slot forever and the table
-	 * (PDP_MAX) fills up until no PDP context can be activated at all. */
-	if (pctx->state != PDP_STATE_CR_CONF && (pctx->mm || !pctx->lib->gsnrc.l)) {
+	 * On Iu, PDP_STATE_CR_CONF is set only after RAB assignment. The GGSN
+	 * may already have created the context while the SGSN state is still
+	 * CR_REQ. Delete must be allowed as soon as the GGSN address is known,
+	 * otherwise RNC loss and the idle timer leave the tunnel forever. */
+	if (!sgsn_pdp_ctx_gn_confirmed(pctx)) {
 		LOGPDPCTXP(LOGL_NOTICE, pctx,
 			   "Skip Delete PDP Context, not confirmed on Gn yet\n");
 		return -EINVAL;
@@ -706,9 +713,18 @@ static int create_pdp_conf(struct pdp_t *pdp, void *cbp, int cause)
 		/* Activate a radio bearer. Accept is sent after RAB response. */
 		if (sgsn_pdp_ctx_iu_rab_activate(pctx, pdp->nsapi) < 0) {
 			if (!pctx->mm->iu.ue_ctx) {
+				if (sgsn->cfg.iu.rnc_loss_pdp == SGSN_RNC_LOSS_PDP_DELETE_GN &&
+				    sgsn_mm_iu_rnc_unavailable(pctx->mm)) {
+					LOGPDPCTXP(LOGL_NOTICE, pctx,
+						   "CREATE PDP confirmed but serving RNC is unavailable; "
+						   "deleting PDP on Gn\n");
+					sgsn_delete_pdp_ctx(pctx);
+					return 0;
+				}
 				LOGPDPCTXP(LOGL_NOTICE, pctx,
 					   "CREATE PDP confirmed but Iu is gone; "
 					   "will assign RAB on the next Iu\n");
+				sgsn_mm_iu_unreachable_timer_start(pctx->mm);
 				return 0;
 			}
 			LOGPDPCTXP(LOGL_ERROR, pctx,

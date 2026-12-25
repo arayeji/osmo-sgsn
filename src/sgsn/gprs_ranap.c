@@ -218,6 +218,7 @@ static int sgsn_ranap_iu_event_mmctx(struct ranap_ue_conn_ctx *ctx, enum ranap_i
 		sgsn_ranap_iu_free_ue(ctx);
 		return rc;
 	}
+	sgsn_mm_ctx_touch(mm);
 
 	switch (type) {
 	case RANAP_IU_EVENT_RAB_ASSIGN:

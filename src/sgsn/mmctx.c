@@ -347,6 +347,7 @@ struct sgsn_mm_ctx *sgsn_mm_ctx_alloc(uint32_t rate_ctr_id)
 #endif
 
 	INIT_LLIST_HEAD(&ctx->pdp_list);
+	sgsn_mm_ctx_touch(ctx);
 	INIT_HLIST_NODE(&ctx->hlist_by_imsi);
 	INIT_HLIST_NODE(&ctx->hlist_by_ptmsi);
 	INIT_HLIST_NODE(&ctx->hlist_by_ptmsi_old);
@@ -450,6 +451,17 @@ static void sgsn_mm_ctx_free(struct sgsn_mm_ctx *mm)
 	rate_ctr_group_free(mm->ctrg);
 
 	talloc_free(mm);
+}
+
+void sgsn_mm_ctx_touch(struct sgsn_mm_ctx *mm)
+{
+	struct timespec now_tp;
+
+	if (!mm)
+		return;
+	if (osmo_clock_gettime(CLOCK_MONOTONIC, &now_tp) < 0)
+		return;
+	mm->last_seen = now_tp.tv_sec;
 }
 
 void sgsn_mm_ctx_cleanup_free(struct sgsn_mm_ctx *mm)
